@@ -1,0 +1,365 @@
+import { TrackedErc721 } from "generated";
+import type {
+  handlerContext,
+  TrackedHolder as TrackedHolderEntity,
+  MiberaStakedToken as MiberaStakedTokenEntity,
+  MiberaStaker as MiberaStakerEntity,
+} from "generated";
+
+import { ZERO_ADDRESS } from "./constants";
+import {
+  TRACKED_ERC721_COLLECTION_KEYS,
+  TRANSFER_TRACKED_COLLECTIONS,
+} from "./tracked-erc721/constants";
+import { STAKING_CONTRACT_KEYS } from "./mibera-staking/constants";
+import { isMarketplaceAddress } from "./marketplaces/constants";
+import { recordAction } from "../lib/actions";
+import { isBurnAddress, isMintFromZero } from "../lib/mint-detection";
+
+const ZERO = ZERO_ADDRESS.toLowerCase();
+
+// Mibera NFT contract address (lowercase)
+const MIBERA_CONTRACT = "0x6666397dfe9a8c469bf65dc744cb1c733416c420";
+
+export const handleTrackedErc721Transfer = TrackedErc721.Transfer.handler(
+  async ({ event, context }) => {
+    const contractAddress = event.srcAddress.toLowerCase();
+    const collectionKey =
+      TRACKED_ERC721_COLLECTION_KEYS[contractAddress] ?? contractAddress;
+    const from = event.params.from.toLowerCase();
+    const to = event.params.to.toLowerCase();
+    const tokenId = event.params.tokenId;
+    const chainId = event.chainId;
+    const txHash = event.transaction.hash;
+    const logIndex = Number(event.logIndex);
+    const timestamp = BigInt(event.block.timestamp);
+    const blockNumber = BigInt(event.block.number);
+
+    // If this is a mint (from zero address), also create a mint action
+    if (from === ZERO) {
+      const mintActionId = `${txHash}_${logIndex}`;
+      recordAction(context, {
+        id: mintActionId,
+        actionType: "mint",
+        actor: to,
+        primaryCollection: collectionKey.toLowerCase(),
+        timestamp,
+        chainId,
+        txHash,
+        logIndex,
+        numeric1: 1n,
+        context: {
+          tokenId: tokenId.toString(),
+          contract: contractAddress,
+        },
+      });
+    }
+
+    // If this is a burn (to zero or dead address), create a burn action
+    if (isBurnAddress(to) && from !== ZERO) {
+      const burnActionId = `${txHash}_${logIndex}_burn`;
+      recordAction(context, {
+        id: burnActionId,
+        actionType: "burn",
+        actor: from,
+        primaryCollection: collectionKey.toLowerCase(),
+        timestamp,
+        chainId,
+        txHash,
+        logIndex,
+        numeric1: 1n,
+        context: {
+          tokenId: tokenId.toString(),
+          contract: contractAddress,
+          burnAddress: to,
+        },
+      });
+    }
+
+    // Track transfers for specific collections (non-mint, non-burn transfers)
+    if (
+      TRANSFER_TRACKED_COLLECTIONS.has(collectionKey) &&
+      from !== ZERO &&
+      !isBurnAddress(to)
+    ) {
+      const transferActionId = `${txHash}_${logIndex}_transfer`;
+      recordAction(context, {
+        id: transferActionId,
+        actionType: "transfer",
+        actor: to, // Recipient is the actor (they received the NFT)
+        primaryCollection: collectionKey.toLowerCase(),
+        timestamp,
+        chainId,
+        txHash,
+        logIndex,
+        numeric1: BigInt(tokenId.toString()),
+        context: {
+          tokenId: tokenId.toString(),
+          contract: contractAddress,
+          from,
+          to,
+          isSecondary: true,
+          viaMarketplace: isMarketplaceAddress(from) || isMarketplaceAddress(to),
+        },
+      });
+    }
+
+    // Check for Mibera staking transfers
+    const isMibera = contractAddress === MIBERA_CONTRACT;
+    const depositContractKey = STAKING_CONTRACT_KEYS[to];
+    const withdrawContractKey = STAKING_CONTRACT_KEYS[from];
+
+    // Handle Mibera staking deposit (user → staking contract)
+    if (isMibera && depositContractKey && from !== ZERO) {
+      await handleMiberaStakeDeposit({
+        context,
+        stakingContract: depositContractKey,
+        stakingContractAddress: to,
+        userAddress: from,
+        tokenId,
+        chainId,
+        txHash,
+        blockNumber,
+        timestamp,
+      });
+      // Don't adjust holder counts - user still owns the NFT (it's staked)
+      return;
+    }
+
+    // Handle Mibera staking withdrawal (staking contract → user)
+    if (isMibera && withdrawContractKey && to !== ZERO) {
+      await handleMiberaStakeWithdrawal({
+        context,
+        stakingContract: withdrawContractKey,
+        stakingContractAddress: from,
+        userAddress: to,
+        tokenId,
+        chainId,
+        txHash,
+        blockNumber,
+        timestamp,
+      });
+      // Don't adjust holder counts - they were never decremented on deposit
+      return;
+    }
+
+    // Normal transfer handling
+    await adjustHolder({
+      context,
+      contractAddress,
+      collectionKey,
+      chainId,
+      holderAddress: from,
+      delta: -1,
+      txHash,
+      logIndex,
+      timestamp,
+      direction: "out",
+    });
+
+    await adjustHolder({
+      context,
+      contractAddress,
+      collectionKey,
+      chainId,
+      holderAddress: to,
+      delta: 1,
+      txHash,
+      logIndex,
+      timestamp,
+      direction: "in",
+    });
+  }
+);
+
+interface AdjustHolderArgs {
+  context: handlerContext;
+  contractAddress: string;
+  collectionKey: string;
+  chainId: number;
+  holderAddress: string;
+  delta: number;
+  txHash: string;
+  logIndex: number;
+  timestamp: bigint;
+  direction: "in" | "out";
+}
+
+async function adjustHolder({
+  context,
+  contractAddress,
+  collectionKey,
+  chainId,
+  holderAddress,
+  delta,
+  txHash,
+  logIndex,
+  timestamp,
+  direction,
+}: AdjustHolderArgs) {
+  if (delta === 0) {
+    return;
+  }
+
+  const address = holderAddress.toLowerCase();
+  if (address === ZERO) {
+    return;
+  }
+
+  const id = `${contractAddress}_${chainId}_${address}`;
+  const existing = await context.TrackedHolder.get(id);
+  const currentCount = existing?.tokenCount ?? 0;
+  const nextCount = currentCount + delta;
+
+  const actionId = `${txHash}_${logIndex}_${direction}`;
+  const normalizedCollection = collectionKey.toLowerCase();
+  const tokenCount = Math.max(0, nextCount);
+
+  recordAction(context, {
+    id: actionId,
+    actionType: "hold721",
+    actor: address,
+    primaryCollection: normalizedCollection,
+    timestamp,
+    chainId,
+    txHash,
+    logIndex,
+    numeric1: BigInt(tokenCount),
+    context: {
+      contract: contractAddress,
+      collectionKey: normalizedCollection,
+      tokenCount,
+      direction,
+    },
+  });
+
+  if (nextCount <= 0) {
+    if (existing) {
+      context.TrackedHolder.deleteUnsafe(id);
+    }
+    return;
+  }
+
+  const holder: TrackedHolderEntity = {
+    id,
+    contract: contractAddress,
+    collectionKey,
+    chainId,
+    address,
+    tokenCount: nextCount,
+  };
+
+  context.TrackedHolder.set(holder);
+}
+
+// Mibera staking helper types and functions
+
+interface MiberaStakeArgs {
+  context: handlerContext;
+  stakingContract: string;
+  stakingContractAddress: string;
+  userAddress: string;
+  tokenId: bigint;
+  chainId: number;
+  txHash: string;
+  blockNumber: bigint;
+  timestamp: bigint;
+}
+
+async function handleMiberaStakeDeposit({
+  context,
+  stakingContract,
+  stakingContractAddress,
+  userAddress,
+  tokenId,
+  chainId,
+  txHash,
+  blockNumber,
+  timestamp,
+}: MiberaStakeArgs) {
+  // Create staked token record
+  const stakedTokenId = `${stakingContract}_${tokenId}`;
+  const stakedToken: MiberaStakedTokenEntity = {
+    id: stakedTokenId,
+    stakingContract,
+    contractAddress: stakingContractAddress,
+    tokenId,
+    owner: userAddress,
+    isStaked: true,
+    depositedAt: timestamp,
+    depositTxHash: txHash,
+    depositBlockNumber: blockNumber,
+    withdrawnAt: undefined,
+    withdrawTxHash: undefined,
+    withdrawBlockNumber: undefined,
+    chainId,
+  };
+  context.MiberaStakedToken.set(stakedToken);
+
+  // Update staker stats
+  const stakerId = `${stakingContract}_${userAddress}`;
+  const existingStaker = await context.MiberaStaker.get(stakerId);
+
+  const staker: MiberaStakerEntity = existingStaker
+    ? {
+        ...existingStaker,
+        currentStakedCount: existingStaker.currentStakedCount + 1,
+        totalDeposits: existingStaker.totalDeposits + 1,
+        lastActivityTime: timestamp,
+      }
+    : {
+        id: stakerId,
+        stakingContract,
+        contractAddress: stakingContractAddress,
+        address: userAddress,
+        currentStakedCount: 1,
+        totalDeposits: 1,
+        totalWithdrawals: 0,
+        firstDepositTime: timestamp,
+        lastActivityTime: timestamp,
+        chainId,
+      };
+
+  context.MiberaStaker.set(staker);
+}
+
+async function handleMiberaStakeWithdrawal({
+  context,
+  stakingContract,
+  stakingContractAddress,
+  userAddress,
+  tokenId,
+  chainId,
+  txHash,
+  blockNumber,
+  timestamp,
+}: MiberaStakeArgs) {
+  // Update staked token record
+  const stakedTokenId = `${stakingContract}_${tokenId}`;
+  const existingStakedToken = await context.MiberaStakedToken.get(stakedTokenId);
+
+  if (existingStakedToken) {
+    const updatedStakedToken: MiberaStakedTokenEntity = {
+      ...existingStakedToken,
+      isStaked: false,
+      withdrawnAt: timestamp,
+      withdrawTxHash: txHash,
+      withdrawBlockNumber: blockNumber,
+    };
+    context.MiberaStakedToken.set(updatedStakedToken);
+  }
+
+  // Update staker stats
+  const stakerId = `${stakingContract}_${userAddress}`;
+  const existingStaker = await context.MiberaStaker.get(stakerId);
+
+  if (existingStaker) {
+    const updatedStaker: MiberaStakerEntity = {
+      ...existingStaker,
+      currentStakedCount: Math.max(0, existingStaker.currentStakedCount - 1),
+      totalWithdrawals: existingStaker.totalWithdrawals + 1,
+      lastActivityTime: timestamp,
+    };
+    context.MiberaStaker.set(updatedStaker);
+  }
+}
